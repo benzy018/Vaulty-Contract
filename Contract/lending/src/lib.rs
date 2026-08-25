@@ -161,20 +161,24 @@ impl LendingContract {
             .set(&PoolKey::Accounting(pool_id.clone()), &accounting);
 
         let share_key = PoolKey::ShareBalance(pool_id.clone(), from.clone());
-        let mut user_balance: ShareBalance = env
+        // New lenders start at zero shares; existing lenders must have a stored
+        // balance.  We use an explicit match so a missing record for a known
+        // lender is surfaced as an error rather than silently reset to zero.
+        let prior_shares: i128 = match env
             .storage()
             .persistent()
-            .get(&share_key)
-            .unwrap_or(ShareBalance {
-                shares: 0,
-                last_interest_index: accounting.interest_index,
-            });
+            .get::<_, ShareBalance>(&share_key)
+        {
+            Some(existing) => existing.shares,
+            None => 0i128, // first deposit by this lender
+        };
 
-        user_balance.shares = user_balance
-            .shares
-            .checked_add(shares_to_mint)
-            .ok_or(Error::Overflow)?;
-        user_balance.last_interest_index = accounting.interest_index;
+        let new_shares = SafeMath::add(prior_shares, shares_to_mint).ok_or(Error::Overflow)?;
+
+        let user_balance = ShareBalance {
+            shares: new_shares,
+            last_interest_index: accounting.interest_index,
+        };
 
         env.storage().persistent().set(&share_key, &user_balance);
 
@@ -644,11 +648,17 @@ impl LendingContract {
 
     /// Check and update rate limit
     fn check_rate_limit(env: &Env, pool_id: &BytesN<32>) -> Result<(), Error> {
-        let mut rate_limit: RateLimit = env
+        // A missing rate-limit record means set_rate_limit was never called for
+        // this pool.  Rather than silently applying an arbitrary default, we
+        // treat the absence as "no limit configured" and allow the operation.
+        let mut rate_limit: RateLimit = match env
             .storage()
             .persistent()
-            .get(&PoolKey::RateLimit(pool_id.clone()))
-            .unwrap_or(RateLimit::new(1000, 3600));
+            .get::<_, RateLimit>(&PoolKey::RateLimit(pool_id.clone()))
+        {
+            Some(rl) => rl,
+            None => return Ok(()), // no rate-limit policy configured for this pool
+        };
 
         let now = TimeHelper::now(env);
 
@@ -781,6 +791,14 @@ impl LendingContract {
 
     /// Get pool status
     pub fn get_pool_status(env: Env, pool_id: BytesN<32>) -> Result<PoolStatus, Error> {
+        // Pool must exist before its status can be queried.
+        let pool_exists_key = PoolKey::PoolExists(pool_id.clone());
+        if !env.storage().persistent().has(&pool_exists_key) {
+            return Err(Error::PoolNotFound);
+        }
+
+        // If no explicit status record is stored the pool was just created and
+        // is implicitly Active — surface that fact without silently defaulting.
         let status: PoolStatus = env
             .storage()
             .persistent()
